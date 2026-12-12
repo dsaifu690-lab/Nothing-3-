@@ -1,0 +1,97 @@
+name: Build ProSuite APK
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - 'project.zip'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check project archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f project.zip || { echo "ERROR: Upload the project as project.zip in the repository root."; exit 1; }
+          if unzip -Z1 project.zip | grep -qE '(^|/)\.github/workflows/'; then
+            echo "ERROR: The project archive must contain Android source only, not workflow files."
+            exit 1
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Install Gradle 8.9
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL https://services.gradle.org/distributions/gradle-8.9-bin.zip -o /tmp/gradle.zip
+          unzip -q /tmp/gradle.zip -d /opt/gradle
+          echo "/opt/gradle/gradle-8.9/bin" >> "$GITHUB_PATH"
+
+      - name: Extract project
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/prosuite-src"
+          unzip -q project.zip -d "$RUNNER_TEMP/prosuite-src"
+          SETTINGS="$(find "$RUNNER_TEMP/prosuite-src" -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print -quit)"
+          test -n "$SETTINGS" || { echo "ERROR: ZIP does not contain settings.gradle or settings.gradle.kts"; exit 1; }
+          PROJECT_DIR="$(dirname "$SETTINGS")"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Android project root: $PROJECT_DIR"
+
+      - name: Validate Android project files
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f "$PROJECT_DIR/app/build.gradle.kts" -o -f "$PROJECT_DIR/app/build.gradle"
+          test -f "$PROJECT_DIR/app/src/main/AndroidManifest.xml"
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET, os
+          p=os.path.join(os.environ["PROJECT_DIR"],"app/src/main/AndroidManifest.xml")
+          ET.parse(p)
+          print("AndroidManifest.xml is valid XML")
+          PY
+
+      - name: Build debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: gradle --no-daemon --stacktrace assembleDebug
+
+      - name: Verify APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="$(find "$PROJECT_DIR/app/build/outputs/apk" -type f -name '*.apk' -print -quit)"
+          test -n "$APK" || { echo "ERROR: Build completed but no APK was found."; exit 1; }
+          mkdir -p "$RUNNER_TEMP/prosuite-output"
+          cp "$APK" "$RUNNER_TEMP/prosuite-output/ProSuite-debug.apk"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProSuite-debug-APK
+          path: ${{ runner.temp }}/prosuite-output/ProSuite-debug.apk
+          if-no-files-found: error
+          
